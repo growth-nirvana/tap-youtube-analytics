@@ -1,66 +1,62 @@
-import singer
-from typing import Dict, Optional
+"""Sync the selected streams, one at a time, in a fixed order: metadata first (the channel and
+its uploads are listed once and shared), then the reports, then audience retention."""
 
-from tap_youtube_analytics import streams
-from tap_youtube_analytics.client import Client
+from __future__ import annotations
+
+from typing import Any, Callable, Dict, List
+
+import singer
+
+from tap_youtube_analytics.analytics import sync_audience_retention
+from tap_youtube_analytics.client import ApiError, Client
+from tap_youtube_analytics.context import Run
+from tap_youtube_analytics.data_api import Channels, sync_channels, sync_comments, sync_playlist_items, sync_playlists, sync_videos
+from tap_youtube_analytics.definitions import REPORTS, STREAMS
+from tap_youtube_analytics.notices import request_failed
+from tap_youtube_analytics.reports import ReportCatalog, sync_report
 
 LOGGER = singer.get_logger()
 
 
-def update_currently_syncing(state: Dict, stream_name: Optional[str]) -> None:
-    """Update currently_syncing in state and write it"""
-    if not stream_name and singer.get_currently_syncing(state):
-        del state["currently_syncing"]
-    else:
-        singer.set_currently_syncing(state, stream_name)
-    singer.write_state(state)
+def selected_streams(catalog: Any) -> List[str]:
+    chosen = set()
+    for entry in catalog.streams:
+        mdata = singer.metadata.to_map(entry.metadata)
+        if singer.metadata.get(mdata, (), "selected") or entry.is_selected():
+            chosen.add(entry.tap_stream_id)
+    return [s for s in STREAMS if s in chosen]
 
 
-def write_schema(stream, client, streams_to_sync, catalog) -> None:
-    """Write schema for stream and its children"""
-    if stream.is_selected():
-        stream.write_schema()
-
-    for child in stream.children:
-        # Optional guard to avoid KeyErrors if a child name is missing
-        if child not in streams.STREAMS:
-            LOGGER.warning(f"Child stream '{child}' not found in STREAMS; skipping.")
-            continue
-
-        child_obj = streams.STREAMS[child](client, catalog.get_stream(child))
-        write_schema(child_obj, client, streams_to_sync, catalog)
-        if child in streams_to_sync:
-            stream.child_to_sync.append(child_obj)
-
-
-def sync(client: Client, config: Dict, catalog: singer.Catalog, state) -> None:
-    """Sync selected streams from catalog"""
-    streams_to_sync = []
-    for stream in catalog.get_selected_streams(state):
-        streams_to_sync.append(stream.stream)
-    LOGGER.info(f"selected_streams: {streams_to_sync}")
-
-    last_stream = singer.get_currently_syncing(state)
-    LOGGER.info(f"last/currently syncing stream: {last_stream}")
-
-    with singer.Transformer() as transformer:
-        for stream_name in streams_to_sync:
-            if stream_name not in streams.STREAMS:
-                LOGGER.warning(f"Stream '{stream_name}' not found in STREAMS; skipping.")
-                continue
-
-            catalog_entry = catalog.get_stream(stream_name)
-            stream = streams.STREAMS[stream_name](client, catalog_entry)
-            if stream.parent:
-                if stream.parent not in streams_to_sync:
-                    streams_to_sync.append(stream.parent)
-                continue
-
-            write_schema(stream, client, streams_to_sync, catalog)
-
-            LOGGER.info(f"START Syncing: {stream_name}")
-            update_currently_syncing(state, stream_name)
-            total_records = stream.sync(state=state, transformer=transformer)
-
-            update_currently_syncing(state, None)
-            LOGGER.info(f"FINISHED Syncing: {stream_name}, total_records: {total_records}")
+def sync(client: Client, config: Dict[str, Any], catalog: Any, state: Dict[str, Any]) -> Run:
+    run = Run(client, config, state, catalog)
+    channels = Channels(run)
+    reports = ReportCatalog(run)
+    data: Dict[str, Callable[[Run, Channels], None]] = {
+        "channels": sync_channels,
+        "videos": sync_videos,
+        "playlists": sync_playlists,
+        "playlist_items": sync_playlist_items,
+        "comments": sync_comments,
+        "audience_retention": sync_audience_retention,
+    }
+    streams = selected_streams(catalog)
+    LOGGER.info("selected streams: %s; channels: %s", ", ".join(streams), ", ".join(run.channel_ids))
+    for stream in streams:
+        LOGGER.info("Beginning sync of '%s'", stream)
+        # The table exists from the first run even when YouTube has nothing for it yet.
+        run.write_schema(stream)
+        try:
+            if stream in REPORTS:
+                sync_report(run, reports, stream)
+            else:
+                data[stream](run, channels)
+        except ApiError as exc:
+            # Listings shared by every channel (channels.list, reportTypes, jobs) name the one
+            # channel when the connection has only one.
+            if not getattr(exc, "reported", False):
+                request_failed(exc, stream, run.channel_ids[0] if len(run.channel_ids) == 1 else None)
+            raise
+        LOGGER.info("Finished sync of '%s': %s rows", stream, run.counts.get(stream, 0))
+    singer.write_state(run.state)
+    LOGGER.info("requests made: %s", client.requests_made)
+    return run

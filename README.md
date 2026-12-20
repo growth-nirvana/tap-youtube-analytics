@@ -1,164 +1,55 @@
-# tap-youtube-analytics
+# tap-youtube-analytics (Growth Nirvana `aria` fork)
 
-This is a [Singer](https://singer.io) tap that produces JSON-formatted data
-following the [Singer
-spec](https://github.com/singer-io/getting-started/blob/master/docs/SPEC.md)
+A [Singer](https://singer.io) tap for a YouTube channel's analytics, with
+[Fivetran's YouTube Analytics](https://fivetran.com/docs/connectors/applications/youtube-analytics) tables and
+columns. Forked from singer-io/tap-youtube-analytics 0.2.1; this fork's work is on the `aria` branch (tags
+`v*-aria.*`), `master` stays singer-io's. Aria (aria-singer-taps, connector `youtube_analytics`) installs a tag.
 
-This tap:
+## Config
 
-- Pulls raw data from the [youtube-analytics API].
-- Extracts the following resources:
-    - [Channels](https://developers.google.com/youtube/v3/docs/channels/list)
+| Key | |
+|---|---|
+| `client_id`, `client_secret`, `refresh_token` | A Google OAuth client and a refresh token signed in with `https://www.googleapis.com/auth/yt-analytics.readonly` and `https://www.googleapis.com/auth/youtube.readonly` |
+| `channel_ids` | The channels to sync (a list or comma-separated). A YouTube sign-in is one channel's: reports and audience retention are read for that channel |
+| `start_date` | First day (`YYYY-MM-DD`) |
+| `end_date` | Optional last day (a run with one keeps its report bookmarks) |
+| `audience_retention_first_days` | Days of audience retention on a channel's first run (7) |
+| `audience_retention_video_days` | Videos uploaded in this many days get audience retention (90) |
+| `user_agent` | Optional |
 
-    - [Playlists](https://developers.google.com/youtube/v3/docs/playlists/list)
-
-    - [PlaylistItems](https://developers.google.com/youtube/v3/docs/playlistItems/list)
-
-    - [Videos](https://developers.google.com/youtube/v3/docs/videos/list)
-
-- Outputs the schema for each resource
-- Incrementally pulls data based on the input state
-
+Discovery makes no API call.
 
 ## Streams
 
+Reporting API (bulk daily reports, one row per dimension combination and day; key `dimensions_hash_key` +
+`date`): `channel_basic`, `channel_province`, `channel_playback_location`, `channel_traffic_source`,
+`channel_device_os`, `channel_demographics`, `channel_sharing_service`, `channel_annotations`, `channel_cards`,
+`channel_end_screens`, `channel_subtitles`, `channel_combined`, `channel_reach_basic`, `channel_reach_combined`,
+`playlist_basic`, `playlist_province`, `playlist_playback_location`, `playlist_traffic_source`,
+`playlist_device_os`, `playlist_combined`. Each uses the newest version of its report type YouTube offers the
+channel and creates the reporting job when there is none: YouTube then makes reports for the job's day and the 30
+days before within 48 hours, and keeps each report 60 days. Only each day's latest report is read (a backfill
+report replaces its day), and the days a run writes always run without a gap from the first changed day to the
+last, so replacing a channel's rows between its first and last written day replaces only days that were read
+again. Coded dimensions (`device_type`, `traffic_source_type`, ...) stay the integers YouTube sends.
 
-[channels](https://developers.google.com/youtube/v3/docs/channels/list)
-- Primary keys: ["id"]
-- Replication strategy: FULL_TABLE
+Data API, read whole every run: `channels`, `videos` (from the uploads playlist), `playlists`, `playlist_items`,
+`comments` (every thread and reply). Columns flattened as Fivetran's (`snippet_title`, `statistics_view_count`).
 
-[playlists](https://developers.google.com/youtube/v3/docs/playlists/list)
-- Primary keys: ["id"]
-- Replication strategy: FULL_TABLE
+Analytics API: `audience_retention` (channel, video, day, `elapsed_video_time_ratio`).
 
-[playlist_items](https://developers.google.com/youtube/v3/docs/playlistItems/list)
-- Primary keys: ["id"]
-- Replication strategy: INCREMENTAL
+Every table has `channel_id`.
 
-[videos](https://developers.google.com/youtube/v3/docs/videos/list)
-- Primary keys: ["id"]
-- Replication strategy: INCREMENTAL
+Not read: captions (need `youtube.force-ssl`), content owner and system-managed reports (need a content owner).
 
+## Logs
 
+`REQUEST FAILED {json}` (the request given up on: stream, channel as `account_id`, HTTP status, Google's reason),
+`YOUTUBE NOTICE {json}` (reporting job created, days skipped, channel unavailable), `ARIA {json}` progress. No
+token, secret or record value is logged.
 
-## Authentication
+## Tests
 
-The tap uses Google's OAuth 2.0 flow. When the connector runs inside Qlik
-Cloud, the authorization code exchange is handled automatically and the stored
-refresh token is injected into the tap configuration. If you're running the tap
-locally, provide `client_id`, `client_secret`, and a valid `refresh_token` in
-the config file.
-
-## Quick Start
-
-1. Install
-
-    Clone this repository, and then install using setup.py. We recommend using a virtualenv:
-
-    ```bash
-    > virtualenv -p python3 venv
-    > source venv/bin/activate
-    > python setup.py install
-    OR
-    > cd .../tap-youtube-analytics
-    > pip install -e .
-    ```
-2. Dependent libraries. The following dependent libraries were installed.
-    ```bash
-    > pip install singer-python
-    > pip install target-stitch
-    > pip install target-json
-    
-    ```
-    - [singer-tools](https://github.com/singer-io/singer-tools)
-    - [target-stitch](https://github.com/singer-io/target-stitch)
-
-3. Create your tap's `config.json` file.  The tap config file for this tap should include these entries:
-   - `start_date` - the default value to use if no bookmark exists for an endpoint (rfc3339 date string)
-   - `user_agent` (string, optional): Process and email for API logging purposes. Example: `tap-youtube-analytics <api_user_email@your_company.com>`
-   - `request_timeout` (integer, `300`): Max time for which request should wait to get a response. Default request_timeout is 300 seconds.
-   
-    ```json
-    {
-        "start_date": "2019-01-01T00:00:00Z",
-        "user_agent": "tap-youtube-analytics <api_user_email@your_company.com>",
-        "request_timeout": 300,
-        ...
-    }
-    ```
-
-    Optionally, also create a `state.json` file. `currently_syncing` is an optional attribute used for identifying the last object to be synced in case the job is interrupted mid-stream. The next run would begin where the last job left off.
-
-    ```json
-    {
-        "currently_syncing": "playlists",
-        "bookmarks": {
-            "videos": {
-                "published_at": "2019-09-27T22:34:39.000000Z"
-            }
-        }
-    }
-    ```
-
-    The tap now stores bookmarks in this nested structure. If an existing state file still contains the older flat timestamps (for example `"videos": "2019-09-27T22:34:39.000000Z"`), the tap will automatically migrate that value on the next run, but we recommend updating persisted state files and documentation to the new shape.
-
-4. Run the Tap in Discovery Mode
-    This creates a catalog.json for selecting objects/fields to integrate:
-    ```bash
-    tap-youtube-analytics --config config.json --discover > catalog.json
-    ```
-   See the Singer docs on discovery mode
-   [here](https://github.com/singer-io/getting-started/blob/master/docs/DISCOVERY_MODE.md)
-
-5. Run the Tap in Sync Mode (with catalog) and [write out to state file](https://github.com/singer-io/getting-started/blob/master/docs/RUNNING_AND_DEVELOPING.md)
-
-    For Sync mode:
-    ```bash
-    > tap-youtube-analytics --config tap_config.json --catalog catalog.json > state.json
-    > tail -1 state.json > state.json.tmp && mv state.json.tmp state.json
-    ```
-    To load to json files to verify outputs:
-    ```bash
-    > tap-youtube-analytics --config tap_config.json --catalog catalog.json | target-json > state.json
-    > tail -1 state.json > state.json.tmp && mv state.json.tmp state.json
-    ```
-    To pseudo-load to [Stitch Import API](https://github.com/singer-io/target-stitch) with dry run:
-    ```bash
-    > tap-youtube-analytics --config tap_config.json --catalog catalog.json | target-stitch --config target_config.json --dry-run > state.json
-    > tail -1 state.json > state.json.tmp && mv state.json.tmp state.json
-    ```
-
-6. Test the Tap
-    
-    While developing the youtube-analytics tap, the following utilities were run in accordance with Singer.io best practices:
-    Pylint to improve [code quality](https://github.com/singer-io/getting-started/blob/master/docs/BEST_PRACTICES.md)
-    ```bash
-    > pylint tap_youtube-analytics -d missing-docstring -d logging-format-interpolation -d too-many-locals -d too-many-arguments
-    ```
-    Pylint test resulted in the following score:
-    ```bash
-    Your code has been rated at 9.67/10
-    ```
-
-    To [check the tap](https://github.com/singer-io/singer-tools)
-    ```bash
-    > tap_youtube-analytics --config tap_config.json --catalog catalog.json | singer-check-tap > state.json
-    > tail -1 state.json > state.json.tmp && mv state.json.tmp state.json
-    ```
-
-    #### Unit Tests
-
-    Unit tests may be run with the following.
-
-    ```
-    python -m pytest --verbose
-    ```
-
-    Note, you may need to install test dependencies.
-
-    ```
-    pip install -e .[dev]
-    ```
----
-
-Copyright &copy; 2019 Stitch
+```
+pip install . pytest && python -m pytest -q tests/unittests
+```
