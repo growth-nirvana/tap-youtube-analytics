@@ -18,7 +18,7 @@ from tap_youtube_analytics.definitions import REPORTS, STREAMS, report_columns, 
 from tap_youtube_analytics.reports import ReportCatalog, latest_per_day, plan_days, rows_of, sync_report
 from tap_youtube_analytics.sync import sync
 
-CHANNEL = "UCabcdefghij-klmnop_qrs"
+CHANNEL = "UCabcdefghij-klmnop_qrst"
 SECRET = "very-secret-refresh-token"
 
 
