@@ -3,15 +3,13 @@
 from setuptools import find_packages, setup
 
 setup(name='tap-youtube-analytics',
-      version='0.2.1',
+      version='0.2.1+aria.1',
       description='Singer.io tap for extracting data from the Youtube Analytics API',
       author='jeff.huth@bytecode.io',
       classifiers=['Programming Language :: Python :: 3 :: Only'],
       py_modules=['tap_youtube_analytics'],
       install_requires=[
-          'backoff==2.2.1',
           'requests==2.34.2',
-          'pyhumps==3.8.0',
           'singer-python==6.8.0'
       ],
       extras_require={
@@ -24,10 +22,5 @@ setup(name='tap-youtube-analytics',
           [console_scripts]
           tap-youtube-analytics=tap_youtube_analytics:main
       ''',
-      packages=find_packages(),
-      package_data={
-          'tap_youtube_analytics': [
-              'schemas/*.json',
-              '*.json'
-          ]
-      })
+      packages=find_packages(exclude=['tests', 'tests.*']),
+      )

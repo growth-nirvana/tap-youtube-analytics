@@ -1,286 +1,190 @@
-import codecs
-import csv
+"""HTTP for the three YouTube APIs: the Data API (metadata), the Reporting API (bulk daily
+reports) and the Analytics API (audience retention), all signed with one Google refresh token.
+
+Retries: connection errors, timeouts, 429, 5xx and Google's per-minute rate limits
+(rateLimitExceeded, userRateLimitExceeded) back off and try again. A daily quota that is used up
+(quotaExceeded, dailyLimitExceeded) is not retried: it lasts until midnight Pacific time.
+Nothing here logs a token, a secret or a response body.
+"""
+
+from __future__ import annotations
+
+import re
+import time
 from datetime import datetime, timedelta, timezone
-import json
-from typing import Any, Dict, List, Mapping, Optional, Tuple, Iterator
+from typing import Any, Dict, Mapping, Optional
 
-import backoff
 import requests
-from requests import session
-from requests.exceptions import ChunkedEncodingError, ConnectionError, Timeout
-from singer import get_logger, metrics
-
-from tap_youtube_analytics.exceptions import ERROR_CODE_EXCEPTION_MAPPING, YoutubeAnalyticsError, YoutubeAnalyticsBackoffError, YoutubeAnalyticsRateLimitError
+from singer import get_logger
 
 LOGGER = get_logger()
+
+TOKEN_URL = "https://oauth2.googleapis.com/token"
+DATA_API = "https://youtube.googleapis.com/youtube/v3"
+REPORTING_API = "https://youtubereporting.googleapis.com/v1"
+ANALYTICS_API = "https://youtubeanalytics.googleapis.com/v2"
+DEFAULT_USER_AGENT = "tap-youtube-analytics"
 REQUEST_TIMEOUT = 300
+MAX_ATTEMPTS = 6
+# Google's reasons for a per-minute limit (retried) and a daily quota (not retried).
+RATE_REASONS = {"rateLimitExceeded", "userRateLimitExceeded", "backendError", "internalError"}
+QUOTA_REASONS = {"quotaExceeded", "dailyLimitExceeded"}
+_SAFE_MESSAGE = re.compile(r"[^A-Za-z0-9 .,:;'()!?/_-]")
 
-def raise_for_error(response: requests.Response) -> None:
-    """Raises the associated response exception. Takes in a response object,
-    checks the status code, and throws the associated exception based on the
-    status code.
 
-    :param resp: requests.Response object
-    """
+class ApiError(Exception):
+    """A request the tap gave up on. status: the HTTP status (0: no answer); reason: Google's
+    errors[0].reason when it gave one; message: Google's message, reduced to plain characters."""
+
+    def __init__(self, status: int, reason: str = "", message: str = "", endpoint: str = "", attempts: int = 1) -> None:
+        self.status = status
+        self.reason = reason
+        self.message = message
+        self.endpoint = endpoint
+        self.attempts = attempts
+        super().__init__(f"HTTP {status} {reason or ''} on {endpoint}: {message}".strip())
+
+    @property
+    def transient(self) -> bool:
+        return self.status == 0 or self.status == 429 or self.status >= 500 or self.reason in RATE_REASONS or self.reason in QUOTA_REASONS
+
+
+def _google_error(response: requests.Response) -> tuple[str, str]:
+    """(reason, message) from Google's error body, without anything but plain words."""
     try:
-        response_json = response.json()
-    except Exception:
-        response_json = {}
-    if response.status_code not in [200, 201, 204]:
-        if response_json.get("error"):
-            message = f"HTTP-error-code: {response.status_code}, Error: {response_json.get('error')}"
-        else:
-            message = "HTTP-error-code: {}, Error: {}".format(
-                response.status_code,
-                response_json.get("message", ERROR_CODE_EXCEPTION_MAPPING.get(
-                    response.status_code, {}).get("message", "Unknown Error")))
-        exc = ERROR_CODE_EXCEPTION_MAPPING.get(
-            response.status_code, {}).get("raise_exception", YoutubeAnalyticsError)
-        raise exc(message, response) from None
+        body = response.json()
+    except ValueError:
+        return "", ""
+    error = body.get("error") if isinstance(body, dict) else None
+    if isinstance(error, str):
+        # The token endpoint: {"error": "invalid_grant", "error_description": "..."}
+        return error, _SAFE_MESSAGE.sub("", str(body.get("error_description") or ""))[:200]
+    if not isinstance(error, dict):
+        return "", ""
+    reasons = [e.get("reason") for e in error.get("errors") or [] if isinstance(e, dict) and e.get("reason")]
+    reason = str(reasons[0]) if reasons else str(error.get("status") or "")
+    return reason, _SAFE_MESSAGE.sub("", str(error.get("message") or ""))[:200]
+
+
+def _endpoint(url: str) -> str:
+    path = requests.utils.urlparse(url).path or "/"
+    # A report's download URL carries ids, not secrets; keep its shape only.
+    return re.sub(r"[^A-Za-z0-9_./-]", "", path)[:160] or "/"
+
 
 class Client:
-    """A Wrapper class.
-    ~~~
-    Performs:
-     - Authentication
-     - Response parsing
-     - HTTP Error handling and retry
-    """
-
-    def __init__(self, config: Mapping[str, Any]) -> None:
+    def __init__(self, config: Mapping[str, Any], session: Optional[requests.Session] = None, sleep=time.sleep) -> None:
         self.config = config
-        self.__access_token = None
-        self.__expires = None
-        self._session = session()
-        self.base_url = "https://www.googleapis.com/youtube/v3"
-        self.google_token_uri = "https://oauth2.googleapis.com/token"
-        self.reporting_url = "https://youtubereporting.googleapis.com/v1"
+        self.session = session or requests.Session()
+        self.sleep = sleep
+        self.user_agent = str(config.get("user_agent") or DEFAULT_USER_AGENT)
+        self.timeout = float(config.get("request_timeout") or REQUEST_TIMEOUT)
+        self._token: Optional[str] = None
+        self._expires = datetime.min.replace(tzinfo=timezone.utc)
+        self.requests_made = 0
 
+    # -- auth --------------------------------------------------------------------------------
+    def access_token(self) -> str:
+        if self._token and self._expires > datetime.now(timezone.utc) + timedelta(seconds=60):
+            return self._token
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                response = self.session.post(
+                    TOKEN_URL,
+                    data={
+                        "grant_type": "refresh_token",
+                        "client_id": self.config["client_id"],
+                        "client_secret": self.config["client_secret"],
+                        "refresh_token": self.config["refresh_token"],
+                    },
+                    headers={"User-Agent": self.user_agent},
+                    timeout=60,
+                )
+            except (requests.ConnectionError, requests.Timeout):
+                if attempt == MAX_ATTEMPTS:
+                    raise ApiError(0, "", "no answer from Google's token endpoint", "/token", attempt)
+                self.sleep(min(60, 2**attempt))
+                continue
+            if response.status_code >= 500 and attempt < MAX_ATTEMPTS:
+                self.sleep(min(60, 2**attempt))
+                continue
+            if response.status_code != 200:
+                reason, message = _google_error(response)
+                # "invalid_grant" on stderr is how the runner knows the sign-in must be done again.
+                LOGGER.error("Google token refresh refused: HTTP %s %s", response.status_code, reason or "")
+                raise ApiError(response.status_code, reason, message, "/token", attempt)
+            data = response.json()
+            self._token = data["access_token"]
+            self._expires = datetime.now(timezone.utc) + timedelta(seconds=int(data.get("expires_in") or 3600))
+            return self._token
+        raise ApiError(0, "", "no answer from Google's token endpoint", "/token", MAX_ATTEMPTS)
 
-        config_request_timeout = config.get("request_timeout")
-        self.request_timeout = float(config_request_timeout) if config_request_timeout else REQUEST_TIMEOUT
+    # -- requests ----------------------------------------------------------------------------
+    def request(self, method: str, url: str, *, params: Optional[Dict[str, Any]] = None, json_body: Any = None, stream: bool = False) -> requests.Response:
+        endpoint = _endpoint(url)
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            headers = {"Authorization": f"Bearer {self.access_token()}", "User-Agent": self.user_agent, "Accept": "application/json"}
+            try:
+                self.requests_made += 1
+                response = self.session.request(method, url, params=params, json=json_body, headers=headers, timeout=self.timeout, stream=stream)
+            except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError) as exc:
+                if attempt == MAX_ATTEMPTS:
+                    raise ApiError(0, "", type(exc).__name__, endpoint, attempt) from None
+                self.sleep(min(120, 2**attempt))
+                continue
+            if response.status_code < 400:
+                return response
+            reason, message = _google_error(response)
+            if response.status_code == 401 and attempt == 1:
+                # An access token that expired early: refresh once.
+                self._token = None
+                continue
+            retry = response.status_code == 429 or response.status_code >= 500 or reason in RATE_REASONS
+            if retry and attempt < MAX_ATTEMPTS:
+                wait = min(120, 2**attempt)
+                LOGGER.info("HTTP %s %s on %s; trying again in %ss (attempt %s of %s)", response.status_code, reason, endpoint, wait, attempt, MAX_ATTEMPTS)
+                self.sleep(wait)
+                continue
+            raise ApiError(response.status_code, reason, message, endpoint, attempt)
+        raise ApiError(0, "", "gave up", endpoint, MAX_ATTEMPTS)
 
-    def __enter__(self):
-        self.check_api_credentials()
-        return self
+    def get_json(self, url: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        return self.request("GET", url, params=params).json()
 
-    def __exit__(self, exception_type, exception_value, traceback):
-        self._session.close()
+    def post_json(self, url: str, body: Any) -> Dict[str, Any]:
+        return self.request("POST", url, json_body=body).json()
 
-    @backoff.on_exception(backoff.expo,
-                        YoutubeAnalyticsBackoffError,
-                        max_tries=5,
-                        factor=2)
-    def check_api_credentials(self) -> None:
-        if self.__access_token is not None and self.__expires > datetime.now(timezone.utc):
-            return
+    def pages(self, url: str, params: Dict[str, Any], items_key: str = "items"):
+        """Every item of a paged list (pageToken / nextPageToken)."""
+        token = None
+        while True:
+            query = {**params, **({"pageToken": token} if token else {})}
+            body = self.get_json(url, query)
+            for item in body.get(items_key) or []:
+                if isinstance(item, dict):
+                    yield item
+            token = body.get("nextPageToken")
+            if not token:
+                return
 
-        headers = {}
-        if self.config["user_agent"]:
-            headers["User-Agent"] = self.config["user_agent"]
-
-        response = self._session.post(
-            url=self.google_token_uri,
-            headers=headers,
-            data={
-                "grant_type": "refresh_token",
-                "client_id": self.config["client_id"],
-                "client_secret": self.config["client_secret"],
-                "refresh_token": self.config["refresh_token"],
-            })
-
-        if response.status_code >= 500:
-            raise YoutubeAnalyticsBackoffError()
-
-        if response.status_code != 200:
-            raise_for_error(response)
-
-        data = response.json()
-        self.__access_token = data["access_token"]
-        # Make this timezone-aware as well
-        # Use timezone-aware datetime to ensure correct comparison and avoid bugs from mixing naive and aware datetimes.
-        self.__expires = datetime.now(timezone.utc) + timedelta(seconds=data["expires_in"])
-        LOGGER.info(f"Authorized, token expires = {self.__expires}")
-
-    def get(self, path=None, url=None, **kwargs):
-        """Calls the make_request method with a prefixed method type `GET`"""
-        return self.__make_request("GET", path=path, url=url, **kwargs)
-
-    def post(self, path=None, url=None, **kwargs):
-        """Calls the make_request method with a prefixed method type `POST`"""
-        return self.__make_request("POST", path=path, url=url, **kwargs)
-
-    def get_raw(self, url=None, **kwargs):
-        """Get raw response without JSON parsing for CSV downloads"""
-        return self.__make_request_raw("GET", url=url, **kwargs)
-
-    def get_report(self, url: str, **kwargs) -> Iterator[Dict[str, Any]]:
-        """Download and stream CSV report rows as dictionaries."""
-        self.check_api_credentials()
-
-        endpoint = kwargs.pop("endpoint", None)
-
-        headers = kwargs.setdefault("headers", {})
-        headers["Authorization"] = f"Bearer {self.__access_token}"
-        if self.config.get("user_agent"):
-            headers["User-Agent"] = self.config["user_agent"]
-
-        kwargs.setdefault("stream", True)
-
-        @backoff.on_exception(
-            wait_gen=backoff.expo,
-            exception=(
-                ConnectionResetError,
-                ConnectionError,
-                ChunkedEncodingError,
-                Timeout,
-                YoutubeAnalyticsBackoffError,
-            ),
-            max_tries=7,
-            factor=3,
-        )
-        def _fetch_rows() -> List[Dict[str, Any]]:
-            """Make the HTTP request, read all CSV rows into a list, and return them.
-
-            Using a regular (non-generator) function so that the backoff decorator
-            wraps the actual network I/O and row-reading work, not just the creation
-            of a generator object (which would be a no-op with respect to retries).
-            """
-            with metrics.http_request_timer(endpoint) as timer:
-                with self._session.request(
-                    "GET",
-                    url,
-                    timeout=self.request_timeout,
-                    **kwargs,
-                ) as response:
-                    timer.tags[metrics.Tag.http_status_code] = response.status_code
-
-                    if response.status_code >= 500:
-                        raise YoutubeAnalyticsBackoffError()
-
-                    if response.status_code == 429:
-                        raise YoutubeAnalyticsRateLimitError()
-
-                    if response.status_code != 200:
-                        raise_for_error(response)
-
-                    reader = csv.DictReader(
-                        codecs.iterdecode(response.iter_lines(), encoding="utf-8"),
-                        delimiter=",",
-                    )
-
-                    return [row for row in reader if row]
-
-        yield from _fetch_rows()
-
-    @backoff.on_exception(
-        wait_gen=backoff.expo,
-        exception=(
-            ConnectionResetError,
-            ConnectionError,
-            ChunkedEncodingError,
-            Timeout,
-            YoutubeAnalyticsBackoffError
-        ),
-        max_tries=7,
-        factor=3,
-    )
-    def __make_request_raw(self, method: str, url=None, **kwargs) -> Optional[str]:
-        """Performs HTTP Operations for raw data (like CSV)"""
-        self.check_api_credentials()
-
-        if "endpoint" in kwargs:
-            endpoint = kwargs["endpoint"]
-            del kwargs["endpoint"]
-        else:
-            endpoint = None
-
-        if "headers" not in kwargs:
-            kwargs["headers"] = {}
-        kwargs["headers"]["Authorization"] = f"Bearer {self.__access_token}"
-
-        if self.config["user_agent"]:
-            kwargs["headers"]["User-Agent"] = self.config["user_agent"]
-
-        with metrics.http_request_timer(endpoint) as timer:
-            response = self._session.request(method, url, timeout=self.request_timeout, **kwargs)
-            timer.tags[metrics.Tag.http_status_code] = response.status_code
-
-        if response.status_code >= 500:
-            raise YoutubeAnalyticsBackoffError()
-
-        if response.status_code == 429:
-            raise YoutubeAnalyticsRateLimitError()
-
-        if response.status_code != 200:
-            raise_for_error(response)
-
-        return response.text
-
-    @backoff.on_exception(
-        wait_gen=backoff.expo,
-        exception=(
-            ConnectionResetError,
-            ConnectionError,
-            ChunkedEncodingError,
-            Timeout,
-            YoutubeAnalyticsBackoffError
-        ),
-        max_tries=7,
-        factor=3,
-    )
-    def __make_request(self, method: str, path=None, url=None, **kwargs) -> Optional[Mapping[Any, Any]]:
-        """Performs HTTP Operations
-        Args:
-            method (str): represents the state file for the tap.
-            endpoint (str): url of the resource that needs to be fetched
-            params (dict): A mapping for url params eg: ?name=Avery&age=3
-            headers (dict): A mapping for the headers that need to be sent
-            body (dict): only applicable to post request, body of the request
-
-        Returns:
-            Dict,List,None: Returns a `Json Parsed` HTTP Response or None if exception
-        """
-        self.check_api_credentials()
-
-        if url and path:
-            url = f"{url}/{path}"
-
-        if not url and path:
-            url = f"{self.base_url}/{path}"
-
-        if "endpoint" in kwargs:
-            endpoint = kwargs["endpoint"]
-            del kwargs["endpoint"]
-        else:
-            endpoint = None
-
-        if "headers" not in kwargs:
-            kwargs["headers"] = {}
-        kwargs["headers"]["Authorization"] = f"Bearer {self.__access_token}"
-
-        if self.config["user_agent"]:
-            kwargs["headers"]["User-Agent"] = self.config["user_agent"]
-
-        if method == "POST":
-            kwargs["headers"]["Content-Type"] = "application/json"
-
-        if kwargs.get("data"):
-            kwargs["data"] = json.dumps(kwargs["data"])
-
-        with metrics.http_request_timer(endpoint) as timer:
-            response = self._session.request(method, url, timeout=self.request_timeout, **kwargs)
-            timer.tags[metrics.Tag.http_status_code] = response.status_code
-
-        if response.status_code >= 500:
-            raise YoutubeAnalyticsBackoffError()
-
-        #Use retry functionality in backoff to wait and retry if
-        #response code equals 429 because rate limit has been exceeded
-        if response.status_code == 429:
-            raise YoutubeAnalyticsRateLimitError()
-
-        if response.status_code != 200:
-            raise_for_error(response)
-
-        return response.json()
+    def download(self, url: str, target) -> int:
+        """Write a report file to target (a binary file), trying the whole download again on a
+        broken connection; returns its bytes."""
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            target.seek(0)
+            target.truncate()
+            response = self.request("GET", url, stream=True)
+            size = 0
+            try:
+                for chunk in response.iter_content(chunk_size=1 << 20):
+                    if chunk:
+                        target.write(chunk)
+                        size += len(chunk)
+                return size
+            except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError) as exc:
+                if attempt == MAX_ATTEMPTS:
+                    raise ApiError(0, "", type(exc).__name__, _endpoint(url), attempt) from None
+                self.sleep(min(120, 2**attempt))
+            finally:
+                response.close()
+        raise ApiError(0, "", "gave up", _endpoint(url), MAX_ATTEMPTS)
